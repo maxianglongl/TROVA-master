@@ -536,30 +536,33 @@ def plot_moisture_sink_source(lon, lat, data, paso, path_output, folder, limit_p
     plt.savefig(path_output+folder+"/"+name+"_"+folder + ".png", bbox_inches='tight', dpi=300)
     plt.close()
 
-def generate_fecha_simulation(ndias, cyear, cmonth, cday, chours, cminutes):
+def generate_fecha_simulation(ndias, cyear, cmonth, cday, chours, cminutes, segment_hours):
     """
     Generates a list of simulation dates.
 
-    This function generates a list of dates for the simulation based on the number of days and the initial date and time components provided.
+    This function generates a list of dates for the simulation based on the number of segments
+    and the initial date and time components provided.
 
     Parameters:
-    ndias (int): Number of days for the simulation.
+    ndias (int): Number of simulation segments to generate.
     cyear (int or list): Initial year(s) of the simulation.
     cmonth (int or list): Initial month(s) of the simulation.
     cday (int or list): Initial day(s) of the simulation.
     chours (int or list): Initial hour(s) of the simulation.
     cminutes (int or list): Initial minute(s) of the simulation.
+    segment_hours (float): Length of each segment in hours.
 
     Returns:
     tuple: A tuple containing lists of years, months, days, hours, and minutes for the simulation dates.
     """
-    nhour = int(ndias * 24)
+    segment_count = int(ndias)
+    segment_hours = float(segment_hours)
     year = []
     mes = []
     dia = []
     hora = []
     mins = []
-    array = np.arange(0, nhour, 24)
+    segment_offsets = [segment_hours * idx for idx in range(segment_count)]
 
     if not isinstance(chours, list):
         chours = [chours]
@@ -572,7 +575,7 @@ def generate_fecha_simulation(ndias, cyear, cmonth, cday, chours, cminutes):
     if not isinstance(cday, list):
         cday = [cday]
 
-    for i in array:
+    for offset in segment_offsets:
         for yy in cyear:
             yy = str(int(yy)).zfill(4)
             for mm in cmonth:
@@ -582,7 +585,7 @@ def generate_fecha_simulation(ndias, cyear, cmonth, cday, chours, cminutes):
                     for hh in chours:
                         for mmin in cminutes:
                             fecha = yy + "-" + mm + "-" + dd + " " + str(int(hh)).zfill(2) + ":" + str(int(mmin)).zfill(2) + ":00"
-                            a = str(time_calc(fecha, float(i)))
+                            a = str(time_calc(fecha, float(offset)))
                             var1 = a.split(" ")
                             var11 = var1[0].split("-")
                             var12 = var1[1].split(":")
@@ -2362,8 +2365,8 @@ def TROVA_LOGO():
     print(" *                          |  |   \ \____/    \__//      \                              *")
     print(" *                                                                                       *")
 
-def main_process(path, paso, comm, size, rank, resolution, numPdX, numPdY, dtime, totaltime, year, month,
-         day, hour, minn, time, path_output,file_mask, name_mascara,name_variable_lon, name_variable_lat,x_lower_left,y_lower_left, 
+def main_process(path, paso, comm, size, rank, resolution, numPdX, numPdY, dtime, totaltime, segment_hours, year, month,
+         day, hour, minn, time, path_output,file_mask, name_mascara,name_variable_lon, name_variable_lat,x_lower_left,y_lower_left,
          type_file,masa,numP, x_left_lower_corner,y_left_lower_corner, x_right_upper_corner,y_right_upper_corner, model, method,
          threshold, filter_value, output_txt, output_npy,output_nc, value_mask, key_gz, save_position_part, use_vertical_layers, 
          vertical_layers,save_position_dqdt, filter_parcels_height,filter_vertical_layers, plotting_parcels_t0, 
@@ -2386,6 +2389,7 @@ def main_process(path, paso, comm, size, rank, resolution, numPdX, numPdY, dtime
     numPdY (int): Number of grid points in the Y direction.
     dtime (int): Time step in minutes.
     totaltime (int): Total simulation time in minutes.
+    segment_hours (float): Length of the aggregation window in hours.
     year (str): Initial year of the simulation.
     month (str): Initial month of the simulation.
     day (str): Initial day of the simulation.
@@ -2437,9 +2441,21 @@ def main_process(path, paso, comm, size, rank, resolution, numPdX, numPdY, dtime
 
     create_directory(path_output)
 
-    filesperday=int(1440/dtime)
+    segment_minutes = float(segment_hours) * 60.0
+    steps_per_segment_float = segment_minutes / float(dtime)
+    steps_per_segment = int(round(steps_per_segment_float))
+    if not np.isclose(steps_per_segment_float, steps_per_segment) or steps_per_segment <= 0:
+        raise ValueError("segment_hours must define a window that is an integer multiple of dtime.")
 
-    t=np.arange(0,int((totaltime/dtime))+filesperday, filesperday)
+    total_steps_float = float(totaltime) / float(dtime)
+    total_steps = int(round(total_steps_float))
+    if not np.isclose(total_steps_float, total_steps):
+        raise ValueError("totaltime must be divisible by dtime.")
+
+    if total_steps % steps_per_segment != 0:
+        raise ValueError("totaltime must contain an integer number of aggregation windows.")
+
+    t=np.arange(0,total_steps+steps_per_segment, steps_per_segment)
 
     lat,lon= grid_point (resolution, numPdX, numPdY,x_lower_left,y_lower_left)
     area=calc_A(resolution, lat, lon)
@@ -2545,8 +2561,8 @@ def main_process(path, paso, comm, size, rank, resolution, numPdX, numPdY, dtime
 
                 if paso ==-1:
                     array_day[int (ndb[ii]-1), :,:]=E_P
-                    date_back=time_calc_day(str(year)+"-"+str(month)+"-"+str(day)+" "+str(hour)+":"+str(minn)+":00", ndb[ii]*(-1))
-                    date_save.append(int(convert_date_to_ordinal(int(date_back.year), int(date_back.month), int(date_back.day), int(date_back.hour), int(date_back.minute), 0)))
+                    date_back=time_calc(str(year)+"-"+str(month)+"-"+str(day)+" "+str(hour)+":"+str(minn)+":00", -segment_hours * ndb[ii])
+                    date_save.append(float(convert_date_to_ordinal(int(date_back.year), int(date_back.month), int(date_back.day), int(date_back.hour), int(date_back.minute), 0)))
                 
                     if use_vertical_layers:
                         for ilayer in range(0,len(vertical_layers)-1):
@@ -2565,8 +2581,8 @@ def main_process(path, paso, comm, size, rank, resolution, numPdX, numPdY, dtime
 
                 if paso ==1:
                     array_day[int(ndf[ii]-1), :,:]=E_P
-                    date_forw=time_calc_day(year+"-"+month+"-"+day+" "+hour+":"+minn+":00", ndf[ii])
-                    date_save.append(int(convert_date_to_ordinal(int(date_forw.year), int(date_forw.month), int(date_forw.day), int(date_forw.hour), int(date_forw.minute), 0)))
+                    date_forw=time_calc(year+"-"+month+"-"+day+" "+hour+":"+minn+":00", segment_hours * ndf[ii])
+                    date_save.append(float(convert_date_to_ordinal(int(date_forw.year), int(date_forw.month), int(date_forw.day), int(date_forw.hour), int(date_forw.minute), 0)))
                     if use_vertical_layers:
                         for ilayer in range(0,len(vertical_layers)-1):
                             array_day_layers[int(ndf[ii]-1), ilayer,:,:]=vars()["EP"+str(int(vertical_layers[ilayer]))+"_"+str(int(vertical_layers[ilayer+1]))]
@@ -2651,6 +2667,7 @@ def TROVA_main(input_file):
     hour = check_paths(content,"hour")
     minn = check_paths(content,"min")
     ndias = check_paths(content,"ndays")
+    segment_hours = check_paths(content, "segment_hours")
     file_mask = check_paths(content,"file_mask")
     name_mascara = check_paths(content,"maskname")
     name_variable_lat = check_paths(content,"maskvar_lat")
@@ -2733,7 +2750,15 @@ def TROVA_main(input_file):
     size = comm.Get_size()
     rank = comm.Get_rank()
 
-    list_year, list_month, list_day, list_hour, list_min=generate_fecha_simulation(ndias, year, month, day, hour, minn)
+    if segment_hours == "":
+        segment_hours = 24.0
+    else:
+        segment_hours = float(segment_hours)
+
+    if segment_hours <= 0:
+        raise ValueError("segment_hours must be a positive number of hours.")
+
+    list_year, list_month, list_day, list_hour, list_min=generate_fecha_simulation(ndias, year, month, day, hour, minn, segment_hours)
     
     if noleap:
         ind=[]
@@ -2815,7 +2840,7 @@ def TROVA_main(input_file):
                 print ('------------------------------------------------------------------------------------------')
 
             start_time = time()
-            main_process(path,paso, comm, size, rank, resolution, numPdX, numPdY, dtime,totaltime,
+            main_process(path,paso, comm, size, rank, resolution, numPdX, numPdY, dtime,totaltime,segment_hours,
                year, month, day, hour, minn,start_time, path_output,file_mask,name_mascara,name_variable_lon, name_variable_lat,x_lower_left,y_lower_left, 
                type_file,masa,numP,x_left_lower_corner,y_left_lower_corner,x_right_upper_corner,y_right_upper_corner, model, method,threshold, filter_value,
                output_txt,output_npy,output_nc, value_mask, key_gz, save_position_part,use_vertical_layers, vertical_layers,save_position_dqdt, filter_parcels_height,
