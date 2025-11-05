@@ -536,30 +536,33 @@ def plot_moisture_sink_source(lon, lat, data, paso, path_output, folder, limit_p
     plt.savefig(path_output+folder+"/"+name+"_"+folder + ".png", bbox_inches='tight', dpi=300)
     plt.close()
 
-def generate_fecha_simulation(ndias, cyear, cmonth, cday, chours, cminutes):
+def generate_fecha_simulation(ndias, cyear, cmonth, cday, chours, cminutes, segment_hours):
     """
     Generates a list of simulation dates.
 
-    This function generates a list of dates for the simulation based on the number of days and the initial date and time components provided.
+    This function generates a list of dates for the simulation based on the number of segments
+    and the initial date and time components provided.
 
     Parameters:
-    ndias (int): Number of days for the simulation.
+    ndias (int): Number of simulation segments to generate.
     cyear (int or list): Initial year(s) of the simulation.
     cmonth (int or list): Initial month(s) of the simulation.
     cday (int or list): Initial day(s) of the simulation.
     chours (int or list): Initial hour(s) of the simulation.
     cminutes (int or list): Initial minute(s) of the simulation.
+    segment_hours (float): Length of each segment in hours.
 
     Returns:
     tuple: A tuple containing lists of years, months, days, hours, and minutes for the simulation dates.
     """
-    nhour = int(ndias * 24)
+    segment_count = int(ndias)
+    segment_hours = float(segment_hours)
     year = []
     mes = []
     dia = []
     hora = []
     mins = []
-    array = np.arange(0, nhour, 24)
+    segment_offsets = [segment_hours * idx for idx in range(segment_count)]
 
     if not isinstance(chours, list):
         chours = [chours]
@@ -572,7 +575,7 @@ def generate_fecha_simulation(ndias, cyear, cmonth, cday, chours, cminutes):
     if not isinstance(cday, list):
         cday = [cday]
 
-    for i in array:
+    for offset in segment_offsets:
         for yy in cyear:
             yy = str(int(yy)).zfill(4)
             for mm in cmonth:
@@ -582,7 +585,7 @@ def generate_fecha_simulation(ndias, cyear, cmonth, cday, chours, cminutes):
                     for hh in chours:
                         for mmin in cminutes:
                             fecha = yy + "-" + mm + "-" + dd + " " + str(int(hh)).zfill(2) + ":" + str(int(mmin)).zfill(2) + ":00"
-                            a = str(time_calc(fecha, float(i)))
+                            a = str(time_calc(fecha, float(offset)))
                             var1 = a.split(" ")
                             var11 = var1[0].split("-")
                             var12 = var1[1].split(":")
@@ -1262,6 +1265,45 @@ def generate_file(paso, dtime, totaltime, fecha, path, key_gz, noleap):
 
     return list_fecha, listdates
 
+
+def find_forward_parposit_netcdf(path):
+    """Locate a single forward NetCDF parposit file inside ``path``."""
+
+    search_path = Path(path)
+    if not search_path.exists():
+        raise FileNotFoundError(f"The path_data directory '{path}' does not exist.")
+
+    candidates = sorted(search_path.glob("*_parposit_forw.nc"))
+    if not candidates:
+        raise FileNotFoundError(
+            f"No NetCDF forward parposit file (e.g. *_parposit_forw.nc) was found in '{path}'."
+        )
+    if len(candidates) > 1:
+        raise ValueError(
+            f"Multiple forward parposit NetCDF files were found in '{path}'. Please keep only one file for each run."
+        )
+    return str(candidates[0])
+
+
+def extract_listdates_from_netcdf(netcdf_path):
+    """Read NetCDF time coordinates and return integer timestamps."""
+
+    with Dataset(netcdf_path) as ds:
+        if "times" not in ds.variables:
+            raise KeyError(
+                f"The NetCDF parposit file '{netcdf_path}' does not contain the 'times' variable."
+            )
+        time_var = ds.variables["times"]
+        time_values = np.asarray(time_var[:], dtype=np.float64)
+        units = getattr(time_var, "units", "days since 1900-01-01")
+        calendar = getattr(time_var, "calendar", "gregorian")
+
+    date_objects = netCDF4.num2date(time_values, units, calendar)
+    listdates = np.array(
+        [int(date.strftime("%Y%m%d%H%M%S")) for date in date_objects], dtype=np.int64
+    )
+    return listdates
+
 def read_proccesor(lista_partposi,submatrix, rank, x_left_lower_corner,y_left_lower_corner,
                x_right_upper_corner,y_right_upper_corner, model, key_gz, type_file, limit_domain):
     
@@ -1666,8 +1708,119 @@ def _backward_dq(lista_partposi ,file_mask, name_mascara,name_variable_lon, name
     
     return matrix_result, Filtered_idPart, matrix_result_por, Filtered_qIni, tensor_org, lat_masked, lon_masked, mascara
 
+def _forward_dq_from_netcdf(netcdf_path, file_mask, name_mascara, name_variable_lon, name_variable_lat,
+                            rank, comm, model, value_mask, path_output, filter_parcels_height,
+                            filter_vertical_layers, limit_domain):
+    """Process forward tracking data stored in a NetCDF parposit file."""
+
+    if rank == 0:
+        print("Reading | " + model + " -> ", netcdf_path)
+        basename = Path(netcdf_path).stem
+        if basename.startswith("partposit_"):
+            run_id = basename.split("_", 1)[1]
+        else:
+            run_id = basename.split("_")[0]
+        log_path = Path(path_output) / run_id / f"{run_id}.txt"
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        f = open(str(log_path), "a")
+    else:
+        f = None
+
+    lat_masked, lon_masked, mascara = load_mask_grid_NR(
+        file_mask, name_mascara, name_variable_lon, name_variable_lat
+    )
+
+    if rank == 0:
+        with Dataset(netcdf_path) as ds:
+            if "partpos" not in ds.variables:
+                raise KeyError(
+                    f"The NetCDF parposit file '{netcdf_path}' does not contain the 'partpos' variable."
+                )
+            partpos_all = np.asarray(ds.variables["partpos"][:], dtype=np.float64)
+    else:
+        partpos_all = None
+
+    partpos_all = comm.bcast(partpos_all, root=0)
+
+    if partpos_all.ndim != 3:
+        raise ValueError(
+            f"The NetCDF parposit file '{netcdf_path}' is expected to have three dimensions (time, npart, properties)."
+        )
+    if partpos_all.shape[0] < 2:
+        raise ValueError(
+            f"The NetCDF parposit file '{netcdf_path}' must contain at least two time records."
+        )
+
+    def _filter_step(step):
+        if limit_domain == 1:
+            return step[step[:, 0] != -999.0]
+        return step
+
+    first_step = _filter_step(partpos_all[0])
+    submatrix = determine_id_binary_grid_NR_fortran(
+        first_step, lat_masked.flatten(), lon_masked.flatten(), mascara.flatten(), value_mask
+    )
+    submatrix = submatrix[np.argsort(submatrix[:, 0])]
+
+    counter_part_height = 0
+    if filter_parcels_height:
+        submatrix, counter_part_height = Filter_by_Height(
+            submatrix, submatrix, -1, filter_vertical_layers[0], filter_vertical_layers[1], len(submatrix[:, 0])
+        )
+
+    next_step = _filter_step(partpos_all[1])
+    matrix_i = search_row_fortran(submatrix[:, 0], next_step)
+
+    dimX, dimY = matrix_i.shape
+    tensor_t = np.ones((partpos_all.shape[0] - 1, dimX, dimY), dtype=np.float64) * (-999.9)
+    tensor_t[0, :, :] = matrix_i
+    tensor_org = np.ones((partpos_all.shape[0], dimX, dimY), dtype=np.float64) * (-999.9)
+    tensor_org[0, :, :] = submatrix
+    tensor_org[1, :, :] = matrix_i
+
+    for step_idx in range(2, partpos_all.shape[0]):
+        filtered_step = _filter_step(partpos_all[step_idx])
+        matrix_step = search_row_fortran(submatrix[:, 0], filtered_step)
+        tensor_t[step_idx - 1, :, :] = matrix_step
+        tensor_org[step_idx, :, :] = matrix_step
+
+    comm.Bcast(tensor_t, root=0)
+    comm.Bcast(tensor_org, root=0)
+
+    matrix_result = np.ones((len(tensor_t[:, 0, 0]) - 1, len(submatrix[:, 0]), 4), dtype=np.float64) * (-999.9)
+    a2 = np.arange(len(tensor_t[:, 0, 0]) - 1)
+    for i in a2:
+        matrix = Kdif_python(tensor_t[i, :, :5], tensor_t[i + 1, :, :5], 1.0)
+        matrix_result[i, :, 2] = matrix[:, 2]
+        matrix_result[i, :, 1] = matrix[:, 1]
+        matrix_result[i, :, 0] = matrix[:, 0]
+        matrix_result[i, :, 3] = matrix[:, 3]
+
+    if rank == 0:
+        print("")
+        print("   + Number of detected parcels within the target region => ", len(matrix_i[:, 0]))
+        if f is not None:
+            f.write("%s %d\n" % ("NumP: ", len(matrix_i[:, 0])))
+        if filter_parcels_height:
+            print(
+                "   + Number of parcels filter by height: Layer ["
+                + str(filter_vertical_layers[0])
+                + " - "
+                + str(filter_vertical_layers[1])
+                + " meters] => ",
+                counter_part_height,
+            )
+            if f is not None:
+                f.write("%s %d\n" % ("by height: ", counter_part_height))
+        if f is not None:
+            f.close()
+
+    return matrix_result, tensor_t[0, :, 0], tensor_t[0, :, 3], tensor_org, lat_masked, lon_masked, mascara
+
+
 def _forward_dq(lista_partposi ,file_mask, name_mascara,name_variable_lon, name_variable_lat,lat_f, lon_f,rank,size,comm, type_file,
-                x_left_lower_corner,y_left_lower_corner, x_right_upper_corner,y_right_upper_corner, model, value_mask, key_gz,path_output,use_vertical_layers, vertical_layers, filter_parcels_height, filter_vertical_layers, limit_domain):
+                x_left_lower_corner,y_left_lower_corner, x_right_upper_corner,y_right_upper_corner, model, value_mask, key_gz,path_output,use_vertical_layers, vertical_layers, filter_parcels_height, filter_vertical_layers, limit_domain,
+                use_netcdf_input=False, netcdf_payload=None):
     """
     Processes forward parcel tracking data.
 
@@ -1698,10 +1851,31 @@ def _forward_dq(lista_partposi ,file_mask, name_mascara,name_variable_lon, name_
     filter_parcels_height (bool): Whether to filter parcels by height.
     filter_vertical_layers (list): List of vertical layers for filtering.
     limit_domain (int): Whether to limit the domain (1 for yes, 0 for no).
+    use_netcdf_input (bool): Whether to read the parcel positions from a NetCDF input file.
+    netcdf_payload (dict): Dictionary containing auxiliary information for NetCDF input (e.g., file path).
 
     Returns:
     tuple: A tuple containing the processed data and additional information.
     """
+    if use_netcdf_input:
+        if netcdf_payload is None or "path" not in netcdf_payload:
+            raise ValueError("A NetCDF parposit path must be provided when use_netcdf_input is True.")
+        return _forward_dq_from_netcdf(
+            netcdf_payload["path"],
+            file_mask,
+            name_mascara,
+            name_variable_lon,
+            name_variable_lat,
+            rank,
+            comm,
+            model,
+            value_mask,
+            path_output,
+            filter_parcels_height,
+            filter_vertical_layers,
+            limit_domain,
+        )
+
     name_file=lista_partposi[0]
     
     if rank==0:
@@ -2362,10 +2536,10 @@ def TROVA_LOGO():
     print(" *                          |  |   \ \____/    \__//      \                              *")
     print(" *                                                                                       *")
 
-def main_process(path, paso, comm, size, rank, resolution, numPdX, numPdY, dtime, totaltime, year, month,
-         day, hour, minn, time, path_output,file_mask, name_mascara,name_variable_lon, name_variable_lat,x_lower_left,y_lower_left, 
+def main_process(path, paso, comm, size, rank, resolution, numPdX, numPdY, dtime, totaltime, segment_hours, year, month,
+         day, hour, minn, time, path_output,file_mask, name_mascara,name_variable_lon, name_variable_lat,x_lower_left,y_lower_left,
          type_file,masa,numP, x_left_lower_corner,y_left_lower_corner, x_right_upper_corner,y_right_upper_corner, model, method,
-         threshold, filter_value, output_txt, output_npy,output_nc, value_mask, key_gz, save_position_part, use_vertical_layers, 
+         threshold, filter_value, output_txt, output_npy,output_nc, value_mask, key_gz, use_parposit_netcdf, save_position_part, use_vertical_layers,
          vertical_layers,save_position_dqdt, filter_parcels_height,filter_vertical_layers, plotting_parcels_t0, 
          plotting_parcels_tracks_on_map, plotting_3Dparcels_tracks, maps_limits, noleap, limit_domain, method_wvrt, 
          plotting_moisture_sink_source, limit_plot):
@@ -2386,6 +2560,7 @@ def main_process(path, paso, comm, size, rank, resolution, numPdX, numPdY, dtime
     numPdY (int): Number of grid points in the Y direction.
     dtime (int): Time step in minutes.
     totaltime (int): Total simulation time in minutes.
+    segment_hours (float): Length of the aggregation window in hours.
     year (str): Initial year of the simulation.
     month (str): Initial month of the simulation.
     day (str): Initial day of the simulation.
@@ -2415,6 +2590,7 @@ def main_process(path, paso, comm, size, rank, resolution, numPdX, numPdY, dtime
     output_nc (int): Whether to output results in NetCDF format (1 for yes, 0 for no).
     value_mask (int): Value to search for in the mask array.
     key_gz (int): Whether to use gzip compression (1 for yes, 0 for no).
+    use_parposit_netcdf (bool): Whether to load forward partposit data from NetCDF input files.
     save_position_part (bool): Whether to save parcel positions at each time step.
     use_vertical_layers (bool): Whether to use vertical layers.
     vertical_layers (list): List of vertical layers.
@@ -2437,9 +2613,21 @@ def main_process(path, paso, comm, size, rank, resolution, numPdX, numPdY, dtime
 
     create_directory(path_output)
 
-    filesperday=int(1440/dtime)
+    segment_minutes = float(segment_hours) * 60.0
+    steps_per_segment_float = segment_minutes / float(dtime)
+    steps_per_segment = int(round(steps_per_segment_float))
+    if not np.isclose(steps_per_segment_float, steps_per_segment) or steps_per_segment <= 0:
+        raise ValueError("segment_hours must define a window that is an integer multiple of dtime.")
 
-    t=np.arange(0,int((totaltime/dtime))+filesperday, filesperday)
+    total_steps_float = float(totaltime) / float(dtime)
+    total_steps = int(round(total_steps_float))
+    if not np.isclose(total_steps_float, total_steps):
+        raise ValueError("totaltime must be divisible by dtime.")
+
+    if total_steps % steps_per_segment != 0:
+        raise ValueError("totaltime must contain an integer number of aggregation windows.")
+
+    t=np.arange(0,total_steps+steps_per_segment, steps_per_segment)
 
     lat,lon= grid_point (resolution, numPdX, numPdY,x_lower_left,y_lower_left)
     area=calc_A(resolution, lat, lon)
@@ -2451,20 +2639,38 @@ def main_process(path, paso, comm, size, rank, resolution, numPdX, numPdY, dtime
     folder=year+month+day+hour+minn+"00"
     create_directory(path_output+folder)
     fecha= year+"-"+month+"-"+day+" "+hour+":"+minn+":"+"00"
-    lista_partposi, listdates=generate_file(paso, dtime, totaltime, fecha, path, key_gz, noleap)
-  
-    if rank==0:
-       if (len(lista_partposi)-2)%size!=0:
-           print("TROVA ERROR: The number of processors must exactly divide the number of partposit files to process (totaltime/dtime).\n Based on your configuration file, the recommended number of processors is " + str(int(totaltime/dtime))) 
-           raise SystemExit("Bye :)")
-    elif (len(lista_partposi)-2)%size!=0:
-      raise SystemExit()
-    
-    verify_binary_files(lista_partposi)
+    netcdf_payload = None
+    if use_parposit_netcdf and paso == 1:
+        if rank == 0:
+            netcdf_path = find_forward_parposit_netcdf(path)
+        else:
+            netcdf_path = None
+        netcdf_path = comm.bcast(netcdf_path, root=0)
+
+        if rank == 0:
+            listdates = extract_listdates_from_netcdf(netcdf_path)
+        else:
+            listdates = None
+        listdates = comm.bcast(listdates, root=0)
+        listdates = np.asarray(listdates, dtype=np.int64)
+        lista_partposi = [netcdf_path]
+        netcdf_payload = {"path": netcdf_path}
+    else:
+        lista_partposi, listdates = generate_file(paso, dtime, totaltime, fecha, path, key_gz, noleap)
+
+        if rank==0:
+           if (len(lista_partposi)-2)%size!=0:
+               print("TROVA ERROR: The number of processors must exactly divide the number of partposit files to process (totaltime/dtime).\n Based on your configuration file, the recommended number of processors is " + str(int(totaltime/dtime)))
+               raise SystemExit("Bye :)")
+        elif (len(lista_partposi)-2)%size!=0:
+          raise SystemExit()
+
+        verify_binary_files(lista_partposi)
     
     if paso==1:
-        matrix_result, id_part, q_ini, partpos, lat_masked, lon_masked, mascara =_forward_dq(lista_partposi, file_mask, name_mascara,name_variable_lon, name_variable_lat,lat, lon,rank,size,comm, type_file,x_left_lower_corner,y_left_lower_corner, 
-                                                                            x_right_upper_corner,y_right_upper_corner, model, value_mask, key_gz, path_output,use_vertical_layers, vertical_layers,filter_parcels_height,filter_vertical_layers, limit_domain)
+        matrix_result, id_part, q_ini, partpos, lat_masked, lon_masked, mascara =_forward_dq(lista_partposi, file_mask, name_mascara,name_variable_lon, name_variable_lat,lat, lon,rank,size,comm, type_file,x_left_lower_corner,y_left_lower_corner,
+                                                                            x_right_upper_corner,y_right_upper_corner, model, value_mask, key_gz, path_output,use_vertical_layers, vertical_layers,filter_parcels_height,filter_vertical_layers, limit_domain,
+                                                                            use_netcdf_input=(use_parposit_netcdf and paso == 1), netcdf_payload=netcdf_payload)
         matrix_save=np.empty((matrix_result.shape[0],matrix_result.shape[1],6))
         matrix_save[:,:,:-2]=matrix_result
         matrix_save[:,:,-2]=id_part
@@ -2545,8 +2751,8 @@ def main_process(path, paso, comm, size, rank, resolution, numPdX, numPdY, dtime
 
                 if paso ==-1:
                     array_day[int (ndb[ii]-1), :,:]=E_P
-                    date_back=time_calc_day(str(year)+"-"+str(month)+"-"+str(day)+" "+str(hour)+":"+str(minn)+":00", ndb[ii]*(-1))
-                    date_save.append(int(convert_date_to_ordinal(int(date_back.year), int(date_back.month), int(date_back.day), int(date_back.hour), int(date_back.minute), 0)))
+                    date_back=time_calc(str(year)+"-"+str(month)+"-"+str(day)+" "+str(hour)+":"+str(minn)+":00", -segment_hours * ndb[ii])
+                    date_save.append(float(convert_date_to_ordinal(int(date_back.year), int(date_back.month), int(date_back.day), int(date_back.hour), int(date_back.minute), 0)))
                 
                     if use_vertical_layers:
                         for ilayer in range(0,len(vertical_layers)-1):
@@ -2565,8 +2771,8 @@ def main_process(path, paso, comm, size, rank, resolution, numPdX, numPdY, dtime
 
                 if paso ==1:
                     array_day[int(ndf[ii]-1), :,:]=E_P
-                    date_forw=time_calc_day(year+"-"+month+"-"+day+" "+hour+":"+minn+":00", ndf[ii])
-                    date_save.append(int(convert_date_to_ordinal(int(date_forw.year), int(date_forw.month), int(date_forw.day), int(date_forw.hour), int(date_forw.minute), 0)))
+                    date_forw=time_calc(year+"-"+month+"-"+day+" "+hour+":"+minn+":00", segment_hours * ndf[ii])
+                    date_save.append(float(convert_date_to_ordinal(int(date_forw.year), int(date_forw.month), int(date_forw.day), int(date_forw.hour), int(date_forw.minute), 0)))
                     if use_vertical_layers:
                         for ilayer in range(0,len(vertical_layers)-1):
                             array_day_layers[int(ndf[ii]-1), ilayer,:,:]=vars()["EP"+str(int(vertical_layers[ilayer]))+"_"+str(int(vertical_layers[ilayer+1]))]
@@ -2651,6 +2857,7 @@ def TROVA_main(input_file):
     hour = check_paths(content,"hour")
     minn = check_paths(content,"min")
     ndias = check_paths(content,"ndays")
+    segment_hours = check_paths(content, "segment_hours")
     file_mask = check_paths(content,"file_mask")
     name_mascara = check_paths(content,"maskname")
     name_variable_lat = check_paths(content,"maskvar_lat")
@@ -2671,6 +2878,7 @@ def TROVA_main(input_file):
     name_target_region = check_paths(content,"name_target_region")
     value_mask = check_paths(content,"mask_value")
     key_gz = check_paths(content,"file_gz")
+    use_parposit_netcdf = check_paths(content,"use_parposit_netcdf")
     save_position_part = check_paths(content,"save_position_part")
     save_position_dqdt = check_paths(content,"save_position_dqdt")
     use_vertical_layers = check_paths(content,"use_vertical_layers")
@@ -2684,6 +2892,11 @@ def TROVA_main(input_file):
     method_wvrt =  check_paths(content,"method_wvrt")
     plotting_moisture_sink_source = check_paths(content,"plotting_moisture_sink_source") 
     limit_plot = check_paths(content,"limits_plot")
+
+    if use_parposit_netcdf == "":
+        use_parposit_netcdf = False
+    else:
+        use_parposit_netcdf = str2boolean(str(use_parposit_netcdf))
 
     save_position_part = str2boolean(save_position_part)
     use_vertical_layers = str2boolean(use_vertical_layers)
@@ -2733,7 +2946,15 @@ def TROVA_main(input_file):
     size = comm.Get_size()
     rank = comm.Get_rank()
 
-    list_year, list_month, list_day, list_hour, list_min=generate_fecha_simulation(ndias, year, month, day, hour, minn)
+    if segment_hours == "":
+        segment_hours = 24.0
+    else:
+        segment_hours = float(segment_hours)
+
+    if segment_hours <= 0:
+        raise ValueError("segment_hours must be a positive number of hours.")
+
+    list_year, list_month, list_day, list_hour, list_min=generate_fecha_simulation(ndias, year, month, day, hour, minn, segment_hours)
     
     if noleap:
         ind=[]
@@ -2787,6 +3008,8 @@ def TROVA_main(input_file):
                     print("+ Mask file -> " + file_mask)
                     print("+ Save parcels' positions at each time step -> " + str(save_position_part))
                     print("+ Save dqdt at each dt -> " + str(save_position_dqdt))
+                    if paso == 1:
+                        print("+ Read partposit input from NetCDF -> " + str(use_parposit_netcdf))
                     print("+ Plot identified parcels within the target region at time t0 -> " + str(plotting_parcels_t0))
                     print("+ Plot identified parcels trajectories on a map -> " + str(plotting_parcels_tracks_on_map))
                     print("+ Plot 3D parcels trajectories -> " + str(plotting_3Dparcels_tracks))
@@ -2815,10 +3038,10 @@ def TROVA_main(input_file):
                 print ('------------------------------------------------------------------------------------------')
 
             start_time = time()
-            main_process(path,paso, comm, size, rank, resolution, numPdX, numPdY, dtime,totaltime,
+            main_process(path,paso, comm, size, rank, resolution, numPdX, numPdY, dtime,totaltime,segment_hours,
                year, month, day, hour, minn,start_time, path_output,file_mask,name_mascara,name_variable_lon, name_variable_lat,x_lower_left,y_lower_left, 
                type_file,masa,numP,x_left_lower_corner,y_left_lower_corner,x_right_upper_corner,y_right_upper_corner, model, method,threshold, filter_value,
-               output_txt,output_npy,output_nc, value_mask, key_gz, save_position_part,use_vertical_layers, vertical_layers,save_position_dqdt, filter_parcels_height,
+               output_txt,output_npy,output_nc, value_mask, key_gz, use_parposit_netcdf, save_position_part,use_vertical_layers, vertical_layers,save_position_dqdt, filter_parcels_height,
                filter_vertical_layers, plotting_parcels_t0, plotting_parcels_tracks_on_map, plotting_3Dparcels_tracks, maps_limits, noleap, limit_domain, method_wvrt, 
                plotting_moisture_sink_source, limit_plot)
             elapsed_time = time() - start_time
